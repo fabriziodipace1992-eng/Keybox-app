@@ -1933,28 +1933,21 @@ const RemoteApi={
   accantonaReso(lottoId, nota){ return RemoteApi.act('accantona_reso',{lotto_id: lottoId, nota}); },
   confermaResoFarmacia(lottoId, nota){ return RemoteApi.act('conferma_reso_farmacia',{lotto_id: lottoId, nota}); },
   async associaLottoEsistente(farmacoId, lotto, scadenza, fiale, unitaPerScatola){
-    // Stessa chiave di idempotenza per il tentativo diretto e per il fallback
-    // via kb_do: se la prima chiamata va a buon fine ma la risposta si perde,
-    // il secondo tentativo non deve creare un secondo lotto.
+    // La RPC standalone kb_associa_lotto_esistente è stata revocata lato
+    // Supabase (era chiamabile senza token): l'associazione passa solo da
+    // kb_do, che richiede il token di sessione. L'operatore viene ricavato
+    // dal token lato server, quindi matricola e nome non si passano più.
+    // Chiave di idempotenza (una per chiamata): se la risposta va persa e
+    // l'operatore ripete, il server vede la stessa chiave e non deve creare
+    // un secondo lotto.
     // NOTA: il server deve ancora implementare la deduplica su questo campo
-    // (kb_associa_lotto_esistente e kb_do); finché non lo fa, la chiave viene
-    // solo trasmessa.
+    // in kb_do; finché non lo fa, la chiave viene solo trasmessa.
     const idem = uid();
-    try {
-      const res = await rpc('kb_associa_lotto_esistente', {
-        p_farmaco_id: farmacoId, p_lotto: lotto, p_scadenza: scadenza,
-        p_fiale_rimaste: fiale, p_unita_per_scatola: unitaPerScatola || 5,
-        p_operatore_matr: S.meId, p_operatore_nome: me()?.nome || '',
-        p_idempotenza: idem
-      });
-      if(res && res.error) throw new UserError(res.error);
-    } catch(err) {
-      await RemoteApi.act('associa_lotto_esistente', {
-        farmaco_id: farmacoId, lotto: lotto, scadenza: scadenza,
-        fiale_rimaste: fiale, unita_per_scatola: unitaPerScatola || 5,
-        idempotenza: idem
-      });
-    }
+    await RemoteApi.act('associa_lotto_esistente', {
+      farmaco_id: farmacoId, lotto: lotto, scadenza: scadenza,
+      fiale_rimaste: fiale, unita_per_scatola: unitaPerScatola || 5,
+      idempotenza: idem
+    });
     await RemoteApi.refresh(true);
   },
   ack(e,note,inviatoMaster){ return RemoteApi.act('ack',{id:e.id,note,inviatoMaster:!!inviatoMaster}); },
