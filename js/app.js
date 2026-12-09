@@ -155,6 +155,7 @@ const initialPersisted = loadPersistedState();
 
 const S={
   loaded:false, loadError:false, staffLoaded:false, readOnly:false,
+  offline:typeof navigator!=='undefined'&&!navigator.onLine,
   config:null, base:null, key:null, staff:{}, events:[], lotti:[],
   repartiOverview:[], masterAlerts:[], masterArchived:[], showArchivedMaster:false,
   meId:null, meUser:null, view:'home', tab:'stato', flow:null,
@@ -602,7 +603,7 @@ function viewTop(){
       <button data-act="goView" data-v="coord" aria-pressed="${S.view==='coord'}"><span class="hide-sm">Pannello coordinatore</span><span class="show-sm">Coordinatore</span>${n?` <span class="count">${n}</span>`:''}</button>
     </nav>
   ` : '')}
-  </header>`;
+  </header>${S.offline?`<div class="demo-band" role="alert">Sei offline: controlla la connessione. Prelievi e registrazioni richiedono la rete.</div>`:''}`;
 }
 
 function viewNewRepartoModal(){
@@ -825,7 +826,7 @@ function codePanel(){
     const left=Math.ceil((S.codeShownUntil-Date.now())/1000);
     return `<section class="keybox" aria-label="Codice della keybox">
       <div class="kb-top"><span class="kb-label">Codice keybox</span><span class="kb-label">in vigore dal ${ddmm(c.codiceDal)}</span></div>
-      <div class="digits" role="text" aria-label="Codice ${esc(String(S.codeValue).split('').join(' '))}">${String(S.codeValue).split('').map(d=>`<span class="digit">${esc(d)}</span>`).join('')}</div>
+      <div class="digits" aria-hidden="true">${String(S.codeValue).split('').map(d=>`<span class="digit">${esc(d)}</span>`).join('')}</div>
       <div class="cd" aria-hidden="true"><span id="cd-bar" style="width:${Math.max(0,(left-1)/CODE_SECONDS*100)}%"></span></div>
       <div class="kb-foot"><span id="cd-txt">Si nasconde tra ${left} s</span><button class="btn btn-kb-quiet btn-sm" data-act="hideCode">Nascondi</button></div>
     </section>`;
@@ -1652,9 +1653,23 @@ function isWeak(code){
   if(code===String(cfg().codice)) return 'È uguale al codice attuale.';
   return '';
 }
+// Controllo di debolezza per il PIN (4-6 cifre): stesse regole del codice
+// keybox, adattate alla lunghezza del PIN. Restituisce il messaggio di
+// errore oppure '' se il PIN è accettabile.
+function isWeakPin(pin){
+  if(!/^\d{4,6}$/.test(pin)) return 'Il PIN deve avere da 4 a 6 cifre numeriche.';
+  const d=pin.split('').map(Number); let asc=true,desc=true;
+  for(let i=1;i<d.length;i++){ if(d[i]!==(d[i-1]+1)%10) asc=false; if(d[i]!==(d[i-1]+9)%10) desc=false; }
+  if(asc||desc) return 'Evita le sequenze come 1234 o 4321.';
+  const cnt={}; d.forEach(x=>cnt[x]=(cnt[x]||0)+1); if(Math.max(...Object.values(cnt))>=3) return 'Evita di ripetere la stessa cifra più di due volte.';
+  return '';
+}
 function genCode(){
   for(let i=0;i<500;i++){ let c=''; try{ const a=new Uint32Array(5); crypto.getRandomValues(a); c=Array.from(a).map(x=>x%10).join(''); }catch(e){ c=Array.from({length:5},()=>Math.floor(Math.random()*10)).join(''); } if(!isWeak(c)) return c; }
-  return '58316';
+  // Niente fallback con codice prefissato: se dopo 500 tentativi non si trova
+  // un codice valido, meglio fallire che restituire un codice noto a chiunque
+  // legga il repository. L'errore viene mostrato come avviso (run() in basso).
+  throw new UserError('Impossibile generare un codice sicuro. Riprova.');
 }
 async function saveFile(filename,data){
   try{ const blob=data instanceof Blob?data:new Blob([data],{type:'text/csv;charset=utf-8'}); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=filename; document.body.appendChild(a); a.click(); setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); },1500); }
@@ -1900,7 +1915,13 @@ const RemoteApi={
       const q = o.qty[f.id] || 0;
       if(q > 0) planMap[f.id] = getFefoPlan(f.id, q);
     }
-    return RemoteApi.act('prelievo',{qty:o.qty, paziente:o.paziente, motivo:o.motivo, note:o.note, fefo_plan:planMap}); 
+    // Chiave di idempotenza: la stessa per tutti i tentativi dello stesso
+    // prelievo (viene generata in prelievoConfirm e conservata in S.flow),
+    // così il server può riconoscere un retry e non registrare due volte.
+    // NOTA: il server (kb_do) deve ancora implementare la deduplica su
+    // questo campo; finché non lo fa, la chiave viene solo trasmessa.
+    const idem = o.idempotenza || uid();
+    return RemoteApi.act('prelievo',{qty:o.qty, paziente:o.paziente, motivo:o.motivo, note:o.note, fefo_plan:planMap, idempotenza:idem}); 
   },
   async transcribed(e, pagina, riga){
     await RemoteApi.act('transcribed',{id:e.id, pagina, riga});
@@ -1912,17 +1933,26 @@ const RemoteApi={
   accantonaReso(lottoId, nota){ return RemoteApi.act('accantona_reso',{lotto_id: lottoId, nota}); },
   confermaResoFarmacia(lottoId, nota){ return RemoteApi.act('conferma_reso_farmacia',{lotto_id: lottoId, nota}); },
   async associaLottoEsistente(farmacoId, lotto, scadenza, fiale, unitaPerScatola){
+    // Stessa chiave di idempotenza per il tentativo diretto e per il fallback
+    // via kb_do: se la prima chiamata va a buon fine ma la risposta si perde,
+    // il secondo tentativo non deve creare un secondo lotto.
+    // NOTA: il server deve ancora implementare la deduplica su questo campo
+    // (kb_associa_lotto_esistente e kb_do); finché non lo fa, la chiave viene
+    // solo trasmessa.
+    const idem = uid();
     try {
       const res = await rpc('kb_associa_lotto_esistente', {
         p_farmaco_id: farmacoId, p_lotto: lotto, p_scadenza: scadenza,
         p_fiale_rimaste: fiale, p_unita_per_scatola: unitaPerScatola || 5,
-        p_operatore_matr: S.meId, p_operatore_nome: me()?.nome || ''
+        p_operatore_matr: S.meId, p_operatore_nome: me()?.nome || '',
+        p_idempotenza: idem
       });
       if(res && res.error) throw new UserError(res.error);
     } catch(err) {
       await RemoteApi.act('associa_lotto_esistente', {
         farmaco_id: farmacoId, lotto: lotto, scadenza: scadenza,
-        fiale_rimaste: fiale, unita_per_scatola: unitaPerScatola || 5
+        fiale_rimaste: fiale, unita_per_scatola: unitaPerScatola || 5,
+        idempotenza: idem
       });
     }
     await RemoteApi.refresh(true);
@@ -2020,7 +2050,9 @@ const A={
     await Api.markKeyIn(); render();
     toast('Chiave registrata come riposta.');
   },
-  startPrelievo(){ const q={}; farmaci().forEach(f=>q[f.id]=0); S.flow={step:1,qty:q,paziente:'',motivo:'somministrazione',note:'',verified:{},err:''}; S.view='prelievo'; S.codeShownUntil=0; render(); window.scrollTo(0,0); },
+  startPrelievo(){
+    if(REMOTE_ON&&!navigator.onLine){ toast('Sei offline: controlla la connessione prima di registrare un prelievo.'); return; }
+    const q={}; farmaci().forEach(f=>q[f.id]=0); S.flow={step:1,qty:q,paziente:'',motivo:'somministrazione',note:'',verified:{},err:''}; S.view='prelievo'; S.codeShownUntil=0; render(); window.scrollTo(0,0); },
   qty(d){ const st=stock(); const F=S.flow; const n=Math.max(0,Math.min((st[d.id]||0),(F.qty[d.id]||0)+Number(d.d))); F.qty[d.id]=n; F.err=''; render(); },
   setMotivo(d){ S.flow.motivo=d.v; S.flow.err=''; render(); },
   prelievoNext(){
@@ -2035,7 +2067,12 @@ const A={
   flowBack(){ S.flow.step=1; S.flow.err=''; render(); window.scrollTo(0,0); },
   async prelievoConfirm(){
     const F=S.flow; if(F.busy) return; F.busy=true; const btn=$('#confirmBtn'); if(btn) btn.disabled=true;
-    try{ F.evt=await Api.prelievo({qty:F.qty,paziente:F.paziente,motivo:F.motivo,note:F.note}); }
+    // La chiave resta la stessa per tutti i tentativi di questa conferma:
+    // se la risposta va persa e l'operatore ripete, il server vede la stessa
+    // chiave e non deve registrare il prelievo due volte (deduplica lato
+    // server ancora da implementare in kb_do).
+    if(!F.idempotenza) F.idempotenza=uid();
+    try{ F.evt=await Api.prelievo({qty:F.qty,paziente:F.paziente,motivo:F.motivo,note:F.note,idempotenza:F.idempotenza}); }
     catch(e){ F.busy=false; if(e&&e.user){ F.step=1; F.err=e.user; render(); window.scrollTo(0,0); return; } throw e; }
     F.busy=false; F.step=3; render(); window.scrollTo(0,0);
   },
@@ -2054,6 +2091,7 @@ const A={
     toast('Prelievo confermato come trascritto sul registro.');
   },
   anotherPrelievo(){
+    if(REMOTE_ON&&!navigator.onLine){ toast('Sei offline: controlla la connessione prima di registrare un prelievo.'); return; }
     const q={}; farmaci().forEach(f=>q[f.id]=0);
     S.flow={step:1,qty:q,paziente:'',motivo:'somministrazione',note:'',verified:{},err:''};
     S.view='prelievo'; render(); window.scrollTo(0,0);
@@ -2242,7 +2280,7 @@ const SUBMIT={
     if(!nome){ err.textContent='Inserisci nome e cognome del coordinatore.'; return; }
     if(!email||!/^\S+@\S+\.\S+$/.test(email)){ err.textContent='Inserisci un indirizzo email valido.'; return; }
     if(!/^[A-Za-z0-9]{3,12}$/.test(mat)){ err.textContent='La matricola deve avere da 3 a 12 caratteri.'; return; }
-    if(!/^\d{4,6}$/.test(pin)){ err.textContent='Il PIN deve avere da 4 a 6 cifre.'; return; }
+    const wPin=isWeakPin(pin); if(wPin){ err.textContent=wPin; return; }
     if(!/^\d{5}$/.test(code)){ err.textContent='Il codice keybox deve avere 5 cifre.'; return; }
 
     try{
@@ -2273,7 +2311,7 @@ const SUBMIT={
     const otp = val('rec-otp'), p1 = val('rec-pin'), p2 = val('rec-conf');
     const err = $('#rec-err2');
     if(!/^\d{6}$/.test(otp)){ err.textContent='Inserisci il codice OTP numerico a 6 cifre.'; return; }
-    if(!/^\d{4,6}$/.test(p1)){ err.textContent='Il nuovo PIN deve avere da 4 a 6 cifre numeriche.'; return; }
+    const wPin=isWeakPin(p1); if(wPin){ err.textContent=wPin; return; }
     if(p1 !== p2){ err.textContent='I due PIN inseriti non coincidono.'; return; }
     try{
       await Api.verifyOtpAndReset(rf.mat, otp, p1);
@@ -2283,7 +2321,7 @@ const SUBMIT={
   },
   async saveMustChangePin(){
     const p1=val('ch-new'), p2=val('ch-conf'); const err=$('#ch-err');
-    if(!/^\d{4,6}$/.test(p1)){ err.textContent='Il PIN deve avere da 4 a 6 cifre numeriche.'; return; }
+    const wPin=isWeakPin(p1); if(wPin){ err.textContent=wPin; return; }
     if(p1!==p2){ err.textContent='I due PIN inseriti non coincidono.'; return; }
     await Api.changeMyPin(p1);
     if(me()) me().deveCambiarePin=false;
@@ -2291,7 +2329,7 @@ const SUBMIT={
   },
   async saveMyPin(){
     const p1=val('mp-new'), p2=val('mp-conf'); const err=$('#mp-err');
-    if(!/^\d{4,6}$/.test(p1)){ err.textContent='Il PIN deve avere da 4 a 6 cifre numeriche.'; return; }
+    const wPin=isWeakPin(p1); if(wPin){ err.textContent=wPin; return; }
     if(p1!==p2){ err.textContent='I due PIN inseriti non coincidono.'; return; }
     await Api.changeMyPin(p1);
     S.showMyPinModal=false; render(); toast('PIN aggiornato.');
@@ -2315,12 +2353,12 @@ const SUBMIT={
   async setup(){
     const rep=val('su-rep'), nome=val('su-nome'), email=val('su-email'), mat=val('su-mat'), pin=val('su-pin'), code=val('su-code'); const err=$('#su-err');
     const g={}; let gBad=false; DEFAULT_FARMACI.forEach(f=>{ const v=val('su-g-'+f.id); if(!/^\d{1,3}$/.test(v)) gBad=true; g[f.id]=Number(v); });
-    let msg='';
+    let msg=''; const wPin=isWeakPin(pin);
     if(!rep) msg='Scrivi il nome del reparto.';
     else if(!nome) msg='Scrivi nome e cognome del coordinatore.';
     else if(!email||!/^\S+@\S+\.\S+$/.test(email)) msg='Inserisci un indirizzo email valido per il recupero PIN.';
     else if(!/^[A-Za-z0-9]{3,12}$/.test(mat)) msg='La matricola deve avere da 3 a 12 lettere o cifre.';
-    else if(!/^\d{4,6}$/.test(pin)) msg='Il PIN deve avere da 4 a 6 cifre.';
+    else if(wPin) msg=wPin;
     else if(!/^\d{5}$/.test(code)) msg='Il codice della keybox deve avere 5 cifre.';
     else if(gBad) msg='Indica quante fiale ci sono in cassetta.';
     if(msg){ err.textContent=msg; return; }
@@ -2331,10 +2369,24 @@ const SUBMIT={
   async carico(){
     const delta={}; const lotti=[]; let any=false, bad=false;
     farmaci().forEach(f=>{
-      const scat = Number(val('ca-scat-'+f.id)) || 0;
-      const unita = Number(val('ca-unita-'+f.id)) || (f.unitaPerScatola || 5);
+      const scatRaw = val('ca-scat-'+f.id);
+      const unitaRaw = val('ca-unita-'+f.id);
+      // 0 scatole = "nessun carico per questo farmaco" (è il valore
+      // predefinito del campo): si accetta. Decimali, negativi e testi no.
+      const scat = scatRaw === '' ? 0 : Number(scatRaw);
+      const unita = unitaRaw === '' ? (f.unitaPerScatola || 5) : Number(unitaRaw);
       const lot = val('ca-lot-'+f.id);
       const exp = val('ca-exp-'+f.id);
+      if(scatRaw !== '' && (!Number.isInteger(scat) || scat < 0)){
+        bad = true;
+        $('#ca-err').textContent = `Le scatole di ${f.nome} devono essere un numero intero (0 = nessun carico).`;
+        return;
+      }
+      if(scat > 0 && (!Number.isInteger(unita) || unita <= 0)){
+        bad = true;
+        $('#ca-err').textContent = `Le fiale per scatola di ${f.nome} devono essere un numero intero maggiore di 0.`;
+        return;
+      }
       if(scat > 0){
         if(!lot || !exp){
           bad = true;
@@ -2420,12 +2472,12 @@ const SUBMIT={
     if(!nome){ err.textContent='Scrivi nome e cognome.'; return; }
     if(!/^[A-Za-z0-9]{3,12}$/.test(mat)){ err.textContent='La matricola deve avere da 3 a 12 lettere o cifre.'; return; }
     if(S.staff[mat]){ err.textContent='Questa matricola è già presente.'; return; }
-    if(!/^\d{4,6}$/.test(pin)){ err.textContent='Il PIN provvisorio deve avere da 4 a 6 cifre.'; return; }
+    const wPin=isWeakPin(pin); if(wPin){ err.textContent=wPin; return; }
     await Api.staffAdd({nome,matricola:mat,pin,ruolo});
     render(); toast(nome+' aggiunto e profilato con obbligo di cambio PIN al primo accesso.');
   },
   async pinSave(f){
-    const id=f.dataset.id, pin=val('pn-pin'); if(!/^\d{4,6}$/.test(pin)){ $('#pn-err').textContent='Il PIN deve avere da 4 a 6 cifre.'; return; }
+    const id=f.dataset.id, pin=val('pn-pin'); const wPin=isWeakPin(pin); if(wPin){ $('#pn-err').textContent=wPin; return; }
     await Api.staffPin(id,pin); S.pinFor=null; render(); toast('PIN provvisorio reimpostato.');
   },
   async qrMake(){ const u=val('qr-url'); if(!/^https?:\/\/\S+$/i.test(u)){ toast('Inserisci un indirizzo che inizi con https://'); return; } S.qrUrl=u; if(u!==cfg().appUrl) await Api.appUrl(u); render(); },
@@ -2522,6 +2574,9 @@ function tick(){
   }
 }
 document.addEventListener('visibilitychange',()=>{ if(REMOTE_ON&&S.token&&document.visibilityState==='visible') Api.refresh(false).catch(e=>{ if(e&&e.session) logout('Sessione scaduta: accedi di nuovo.'); }); });
+// Stato rete: aggiorna il banner "Sei offline" quando la connessione cambia.
+window.addEventListener('online',()=>{ S.offline=false; changed(); toast('Connessione ripristinata.'); });
+window.addEventListener('offline',()=>{ S.offline=true; changed(); });
 
 async function boot(){
   render();
